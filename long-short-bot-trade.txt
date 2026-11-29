@@ -1,6 +1,6 @@
 //@version=5
-// Version: 2.0.12
-indicator("Long/Short Bot-trade v2.0.12", overlay=true)
+// Version: 2.0.13
+indicator("Long/Short Bot-trade v2.0.13", overlay=true)
 
 // --- THIẾT LẬP MỨC GIÁ & NẾN VÀO LỆNH ---
 grp_setup      = "1. Mức giá & Vị trí nến vào lệnh"
@@ -397,8 +397,9 @@ if barstate.islast
 
         // 5. Nhãn trạng thái lệnh kết hợp P&L / MFE / MAE
         if showStatus
-            float lblPriceY = isLong ? finalTP : finalSL
-            statusLbl := label.new(finalEndBar, lblPriceY, "[" + posName + "] " + statusText, color=statusColor, textcolor=color.white, style=label.style_label_left, size=size.small)
+            float lblOffset = riskDist * 0.15
+            float lblPriceY = (isLong ? finalTP : finalSL) + lblOffset
+            statusLbl := label.new(finalEndBar, lblPriceY, "[" + posName + "] " + statusText, color=statusColor, textcolor=color.white, style=label.style_label_lower_left, size=size.small)
 
         // 6. Nhãn khối lượng vào lệnh
         if showVol

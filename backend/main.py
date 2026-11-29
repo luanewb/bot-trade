@@ -51,8 +51,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Binance Futures Long/Short Tracker Bot v2.0.12",
-    version="2.0.12",
+    title="Binance Futures Long/Short Tracker Bot v2.0.13",
+    version="2.0.13",
     lifespan=lifespan,
 )
 
@@ -119,7 +119,7 @@ class ModifyTradeRequest(BaseModel):
 async def health_check():
     return {
         "status": "ok",
-        "version": "2.0.12",
+        "version": "2.0.13",
         "mode": engine.settings["trading_mode"],
         "account_balance": engine.account_cache.get("balance", 0.0),
         "use_account_balance_for_risk": bool(engine.settings.get("use_account_balance_for_risk", False)),
