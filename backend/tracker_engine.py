@@ -19,7 +19,7 @@ COUNTED_TRADE_STATUSES = ("ACTIVE", "HIT_TP", "HIT_SL", "HIT_HARD_SL", "HIT_BE",
 
 class TrackerEngine:
     """
-    Bộ máy quản lý lệnh chuẩn Long/Short Tracker v2.0.11 kết hợp chuẩn thao tác MT5
+    Bộ máy quản lý lệnh chuẩn Long/Short Tracker v2.0.12 kết hợp chuẩn thao tác MT5
     trên Binance Futures (hỗ trợ PAPER, TESTNET, MAINNET).
     """
 
@@ -65,10 +65,11 @@ class TrackerEngine:
             "total_floating_r": 0.0,
         }
         self.event_logs: List[Dict[str, Any]] = []
+        self._exchange_balance_synced: bool = False
         self._lock = asyncio.Lock()
         self._load_trades()
         self._load_daily_counts()
-        self._log("INFO", f"Khởi động Long/Short Tracker Bot v2.0.11 (Chế độ: {self.settings['trading_mode']})")
+        self._log("INFO", f"Khởi động Long/Short Tracker Bot v2.0.12 (Chế độ: {self.settings['trading_mode']})")
 
     def calc_be_price(self, symbol: str, side: str, entry_px: float, fee_pct: Optional[float] = None) -> float:
         """Tính mức giá Chốt Hòa (Breakeven) cộng phí 2 chiều (mặc định 0.04%)."""
@@ -230,6 +231,7 @@ class TrackerEngine:
         self.client.testnet_api_key = str(self.settings.get("binance_testnet_api_key", "")).strip()
         self.client.testnet_api_secret = str(self.settings.get("binance_testnet_api_secret", "")).strip()
         self.client._hedge_mode_cache = None
+        self._exchange_balance_synced = False
         self._save_settings()
         self._log("INFO", f"Đã cập nhật cấu hình hệ thống (Chế độ: {self.settings['trading_mode']})")
         return self.get_public_settings()
@@ -301,12 +303,37 @@ class TrackerEngine:
             input_volume = float(payload.get("volume") or 0.0)
             input_risk_usd = float(payload.get("risk_usd") or 0.0)
 
-            use_acct_bal = bool(payload.get("use_account_balance", self.settings.get("use_account_balance_for_risk", False)))
-            base_balance = float(
-                payload.get("account_balance")
-                or self.account_cache.get("balance")
-                or self.settings.get("paper_balance", 10000.0)
-            )
+            if payload.get("use_account_balance") is not None:
+                use_acct_bal = bool(payload["use_account_balance"])
+            else:
+                use_acct_bal = bool(self.settings.get("use_account_balance_for_risk", False))
+
+            is_live_mode = self.settings["trading_mode"] in ("TESTNET", "MAINNET")
+            if is_live_mode and self.client.has_valid_credentials() and (use_acct_bal or high_risk_mode or not self._exchange_balance_synced):
+                try:
+                    acct = await self.client.get_account_summary()
+                    self.account_cache["balance"] = round(acct["totalWalletBalance"], 2)
+                    self.account_cache["equity"] = round(acct["totalMarginBalance"], 2)
+                    self.account_cache["unrealized_pnl"] = round(acct["totalUnrealizedProfit"], 2)
+                    self.account_cache["used_margin"] = round(acct["totalInitialMargin"], 2)
+                    self.account_cache["free_margin"] = round(acct["availableBalance"], 2)
+                    self._exchange_balance_synced = True
+                except Exception as e:
+                    self._log("WARN", f"Không đồng bộ được số dư mới nhất từ Binance (dùng số dư cache): {e}")
+
+            if is_live_mode and self._exchange_balance_synced and float(self.account_cache.get("balance") or 0.0) > 0:
+                base_balance = float(self.account_cache["balance"])
+            elif use_acct_bal:
+                base_balance = float(
+                    self.account_cache.get("balance")
+                    or self.settings.get("paper_balance", 10000.0)
+                )
+            else:
+                base_balance = float(
+                    payload.get("account_balance")
+                    or self.account_cache.get("balance")
+                    or self.settings.get("paper_balance", 10000.0)
+                )
 
             hard_sl_pct = float(payload.get("hard_sl_pct") or 4.0)
             hard_sl_px = 0.0
@@ -398,8 +425,11 @@ class TrackerEngine:
                 "close_reason": None,
                 "exchange_entry_order_id": None,
                 "exchange_sl_order_id": None,
+                "exchange_sl_is_algo": True,
                 "exchange_tp_order_id": None,
+                "exchange_tp_is_algo": True,
                 "exchange_hard_sl_order_id": None,
+                "exchange_hard_sl_is_algo": True,
             }
 
             # Nếu ở chế độ TESTNET hoặc MAINNET -> Đặt lệnh thật lên Binance Futures
@@ -466,11 +496,15 @@ class TrackerEngine:
 
         symbol = trade["symbol"]
         # Hủy SL/TP cũ nếu có
-        for oid_key in ("exchange_sl_order_id", "exchange_tp_order_id", "exchange_hard_sl_order_id"):
+        for oid_key, algo_key in (
+            ("exchange_sl_order_id", "exchange_sl_is_algo"),
+            ("exchange_tp_order_id", "exchange_tp_is_algo"),
+            ("exchange_hard_sl_order_id", "exchange_hard_sl_is_algo"),
+        ):
             old_oid = trade.get(oid_key)
             if old_oid:
                 try:
-                    await self.client.cancel_order(symbol, int(old_oid))
+                    await self.client.cancel_any_order(symbol, int(old_oid), is_algo=bool(trade.get(algo_key, True)))
                 except Exception:
                     pass
                 trade[oid_key] = None
@@ -488,6 +522,8 @@ class TrackerEngine:
                     price=be_px,
                 )
                 trade["exchange_sl_order_id"] = be_order.get("orderId")
+                trade["exchange_sl_is_algo"] = False
+                self._log("SUCCESS", f"⚖️ Đã đặt lệnh Limit Chốt Hòa trên Binance cho {symbol} @ {be_px}")
             except Exception as e:
                 self._log("ERROR", f"Lỗi đặt lệnh Limit Chốt Hòa trên sàn cho {symbol}: {e}")
 
@@ -501,7 +537,10 @@ class TrackerEngine:
                     hard_sl_price=hard_sl_px,
                 )
                 if res_hard.get("hard_sl_order"):
-                    trade["exchange_hard_sl_order_id"] = res_hard["hard_sl_order"].get("orderId")
+                    trade["exchange_hard_sl_order_id"] = res_hard["hard_sl_order"].get("orderId") or res_hard["hard_sl_order"].get("algoId")
+                    trade["exchange_hard_sl_is_algo"] = bool(res_hard["hard_sl_order"].get("is_algo", True))
+                elif res_hard.get("hard_sl_error"):
+                    self._log("ERROR", f"Lỗi gắn Hard SL 4% trên Binance cho {symbol}: {res_hard['hard_sl_error']}")
             return
 
         res = await self.client.place_sl_tp_orders(
@@ -514,23 +553,53 @@ class TrackerEngine:
             be_price=trade.get("be_price", 0.0),
             hard_sl_price=hard_sl_px,
         )
+        attached_parts: List[str] = []
         if res.get("sl_order"):
-            trade["exchange_sl_order_id"] = res["sl_order"].get("orderId")
+            trade["exchange_sl_order_id"] = res["sl_order"].get("orderId") or res["sl_order"].get("algoId")
+            trade["exchange_sl_is_algo"] = bool(res["sl_order"].get("is_algo", True))
+            attached_parts.append(f"SL {trade['sl']}")
+        elif res.get("sl_error"):
+            self._log("ERROR", f"Lỗi gắn SL ({trade['sl']}) lên Binance cho {symbol}: {res['sl_error']}")
+
         if res.get("tp_order"):
-            trade["exchange_tp_order_id"] = res["tp_order"].get("orderId")
+            trade["exchange_tp_order_id"] = res["tp_order"].get("orderId") or res["tp_order"].get("algoId")
+            trade["exchange_tp_is_algo"] = bool(res["tp_order"].get("is_algo", True))
+            attached_parts.append(f"TP {trade['tp']}")
+        elif res.get("tp_error"):
+            self._log("ERROR", f"Lỗi gắn TP ({trade['tp']}) lên Binance cho {symbol}: {res['tp_error']}")
+
         if res.get("hard_sl_order"):
-            trade["exchange_hard_sl_order_id"] = res["hard_sl_order"].get("orderId")
+            trade["exchange_hard_sl_order_id"] = res["hard_sl_order"].get("orderId") or res["hard_sl_order"].get("algoId")
+            trade["exchange_hard_sl_is_algo"] = bool(res["hard_sl_order"].get("is_algo", True))
+            attached_parts.append(f"SL cứng 4% {hard_sl_px}")
+        elif res.get("hard_sl_error"):
+            self._log("ERROR", f"Lỗi gắn SL cứng 4% ({hard_sl_px}) lên Binance cho {symbol}: {res['hard_sl_error']}")
+
+        if attached_parts:
+            self._log("SUCCESS", f"🛡️ Đã gắn {' | '.join(attached_parts)} lên Binance Futures (tab Conditional) cho {symbol}")
 
     async def _cleanup_exchange_orders(self, trade: Dict[str, Any]) -> None:
         """Tự động dọn các lệnh chờ Entry / SL / TP / Hard SL còn sót trên Binance Futures."""
         if self.settings["trading_mode"] not in ("TESTNET", "MAINNET"):
             return
         symbol = trade["symbol"]
-        for oid_key in ("exchange_entry_order_id", "exchange_sl_order_id", "exchange_tp_order_id", "exchange_hard_sl_order_id"):
+        entry_oid = trade.get("exchange_entry_order_id")
+        if entry_oid:
+            try:
+                await self.client.cancel_order(symbol, int(entry_oid))
+            except Exception:
+                pass
+            trade["exchange_entry_order_id"] = None
+
+        for oid_key, algo_key in (
+            ("exchange_sl_order_id", "exchange_sl_is_algo"),
+            ("exchange_tp_order_id", "exchange_tp_is_algo"),
+            ("exchange_hard_sl_order_id", "exchange_hard_sl_is_algo"),
+        ):
             oid = trade.get(oid_key)
             if oid:
                 try:
-                    await self.client.cancel_order(symbol, int(oid))
+                    await self.client.cancel_any_order(symbol, int(oid), is_algo=bool(trade.get(algo_key, True)))
                 except Exception:
                     pass
                 trade[oid_key] = None
@@ -838,6 +907,7 @@ class TrackerEngine:
 
         # Nếu đang ở TESTNET / MAINNET và có API Key -> Đồng bộ số dư & trạng thái lệnh từ sàn
         exchange_open_order_ids = set()
+        open_orders_synced = False
         if self.settings["trading_mode"] in ("TESTNET", "MAINNET") and self.client.has_valid_credentials():
             try:
                 acct = await self.client.get_account_summary()
@@ -846,8 +916,10 @@ class TrackerEngine:
                 self.account_cache["unrealized_pnl"] = round(acct["totalUnrealizedProfit"], 2)
                 self.account_cache["used_margin"] = round(acct["totalInitialMargin"], 2)
                 self.account_cache["free_margin"] = round(acct["availableBalance"], 2)
+                self._exchange_balance_synced = True
                 open_orders = await self.client.get_open_orders()
                 exchange_open_order_ids = {int(o["orderId"]) for o in open_orders if "orderId" in o}
+                open_orders_synced = True
             except Exception:
                 pass
 
@@ -880,15 +952,47 @@ class TrackerEngine:
 
                 # 1. Trạng thái WAITING -> Kiểm tra khớp Entry (giống f_processSegment trong long-short-tracker.txt)
                 if status == "WAITING":
-                    # Kiểm tra xem đường giá cắt qua mức Entry hoặc lệnh trên sàn đã khớp
-                    crossed_entry = (entry >= seg_min and entry <= seg_max) or (
-                        is_long and mark_px <= entry and prev_px >= entry
-                    ) or (not is_long and mark_px >= entry and prev_px <= entry)
-
                     ex_oid = trade.get("exchange_entry_order_id")
-                    if self.settings["trading_mode"] in ("TESTNET", "MAINNET") and ex_oid and exchange_open_order_ids:
-                        if int(ex_oid) not in exchange_open_order_ids and crossed_entry:
-                            crossed_entry = True
+                    if self.settings["trading_mode"] in ("TESTNET", "MAINNET") and ex_oid and open_orders_synced:
+                        if int(ex_oid) in exchange_open_order_ids:
+                            # Lệnh Limit vẫn đang mở trên sàn Binance -> chưa khớp
+                            crossed_entry = False
+                        else:
+                            # Lệnh không còn trong danh sách Open Orders -> kiểm tra chính xác trạng thái trên Binance
+                            crossed_entry = False
+                            try:
+                                ex_detail = await self.client.get_order(sym, int(ex_oid))
+                                ex_status = str(ex_detail.get("status", "")).upper()
+                                exec_qty = float(ex_detail.get("executedQty") or 0.0)
+                                avg_px = float(ex_detail.get("avgPrice") or 0.0)
+                                if ex_status == "FILLED" or (ex_status == "PARTIALLY_FILLED" and exec_qty > 0):
+                                    if avg_px > 0:
+                                        entry = self.client.round_price(sym, avg_px)
+                                        trade["entry"] = entry
+                                        trade["risk_dist"] = abs(entry - sl)
+                                        r_dist = trade["risk_dist"]
+                                        trade["be_price"] = self.calc_be_price(sym, trade["side"], entry, trade.get("be_fee_pct"))
+                                        trade["notional_usd"] = round(trade["quantity"] * entry, 2)
+                                        trade["risk_usd"] = round(trade["quantity"] * r_dist, 2)
+                                    crossed_entry = True
+                                elif ex_status in ("CANCELED", "EXPIRED", "REJECTED"):
+                                    trade["status"] = "CANCELED"
+                                    trade["closed_at"] = int(time.time() * 1000)
+                                    trade["close_reason"] = f"EXCHANGE_{ex_status}"
+                                    trade["exchange_entry_order_id"] = None
+                                    changed = True
+                                    self._log(
+                                        "WARN",
+                                        f"🔄 Đồng bộ từ Binance: Lệnh chờ {trade['side']} {sym} ({tid}) đã bị {ex_status} trên sàn.",
+                                    )
+                                    continue
+                            except Exception as e:
+                                self._log("WARN", f"Không kiểm tra được trạng thái lệnh {ex_oid} trên Binance: {e}")
+                    else:
+                        # Chế độ PAPER (hoặc không có exchange_entry_order_id): kiểm tra đường giá cắt Entry
+                        crossed_entry = (entry >= seg_min and entry <= seg_max) or (
+                            is_long and mark_px <= entry and prev_px >= entry
+                        ) or (not is_long and mark_px >= entry and prev_px <= entry)
 
                     if crossed_entry:
                         daily_status = self.get_daily_trade_status()
@@ -1008,11 +1112,15 @@ class TrackerEngine:
                             changed = True
 
                             if self.settings["trading_mode"] in ("TESTNET", "MAINNET"):
-                                # Hủy lệnh TP trên sàn Binance
+                                # Hủy lệnh TP trên sàn Binance (hỗ trợ cả Algo Order và Order thường)
                                 tp_oid = trade.get("exchange_tp_order_id")
                                 if tp_oid:
                                     try:
-                                        await self.client.cancel_order(sym, int(tp_oid))
+                                        await self.client.cancel_any_order(
+                                            sym,
+                                            int(tp_oid),
+                                            is_algo=bool(trade.get("exchange_tp_is_algo", True)),
+                                        )
                                     except Exception:
                                         pass
                                     trade["exchange_tp_order_id"] = None
@@ -1117,7 +1225,7 @@ class TrackerEngine:
         daily_limit = self.get_daily_trade_status()
 
         return {
-            "version": "2.0.11",
+            "version": "2.0.12",
             "mode": self.settings["trading_mode"],
             "account": self.account_cache,
             "positions": active_positions,

@@ -1,4 +1,4 @@
-// Long/Short Tracker Bridge v2.0.11 - Nút Đặt Lệnh, Stop-Limit Chốt Hòa & Mode Mạo Hiểm (Alt+B) trên TradingView
+// Long/Short Tracker Bridge v2.0.12 - Nút Đặt Lệnh, Stop-Limit Chốt Hòa & Mode Mạo Hiểm (Alt+B) trên TradingView
 (function () {
   const oldPanel = document.getElementById("ls-tracker-floating-panel");
   if (oldPanel) oldPanel.remove();
@@ -8,6 +8,39 @@
   let autoSyncEnabled = true;
   let isMinimized = false;
   let detectedAccountBalance = 10000.0;
+  let botAccountBalance = 0.0;
+  let botUseAccountBalance = true;
+  let botTradingMode = "PAPER";
+
+  function syncBotHealth() {
+    const applyHealth = (data) => {
+      if (!data) return;
+      if (typeof data.account_balance === "number" && data.account_balance > 0) {
+        botAccountBalance = data.account_balance;
+        detectedAccountBalance = data.account_balance;
+      }
+      if (typeof data.use_account_balance_for_risk === "boolean") {
+        botUseAccountBalance = data.use_account_balance_for_risk;
+      }
+      if (data.mode) {
+        botTradingMode = String(data.mode).toUpperCase();
+      }
+      const dot = document.getElementById("lst-dot");
+      if (dot) dot.style.background = botTradingMode === "MAINNET" ? "#f43f5e" : (botTradingMode === "TESTNET" ? "#f59e0b" : "#10b981");
+      if (typeof updateSideBadge === "function") updateSideBadge();
+    };
+
+    if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+      chrome.runtime.sendMessage({ type: "CHECK_HEALTH", botUrl: BOT_URL }, (res) => {
+        if (res && res.ok && res.data) applyHealth(res.data);
+      });
+    } else {
+      fetch(`${BOT_URL}/api/health`)
+        .then((r) => r.json())
+        .then((d) => applyHealth(d))
+        .catch(() => {});
+    }
+  }
 
   function parseTvNumber(str) {
     if (str === null || str === undefined) return NaN;
@@ -135,7 +168,7 @@
     <div id="lst-header" style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#1e222d;border-radius:8px 8px 0 0;cursor:move;">
       <div style="display:flex;align-items:center;gap:6px;font-weight:700;font-size:12px;color:#fcd535;">
         <span id="lst-dot" style="width:8px;height:8px;border-radius:50%;background:#10b981;display:inline-block;"></span>
-        <span>⚡ LONG/SHORT TRACKER v2.0.11</span>
+        <span>⚡ LONG/SHORT TRACKER v2.0.12</span>
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
         <button id="lst-sync-now" title="Đọc lại giá từ biểu đồ ngay lập tức" style="background:#334155;border:none;color:#e2e8f0;border-radius:4px;cursor:pointer;font-size:10px;padding:2px 6px;font-weight:600;">🔄 Sync</button>
@@ -289,13 +322,16 @@
     const entry = parseFloat(document.getElementById("lst-entry").value) || 0;
     const sl = parseFloat(document.getElementById("lst-sl").value) || 0;
     const rr = parseFloat(document.getElementById("lst-rr").value) || 2.0;
+    const riskPct = parseFloat(document.getElementById("lst-risk-pct").value) || 1.0;
     const isHR = document.getElementById("lst-high-risk").checked;
     const badge = document.getElementById("lst-side-badge");
     const bePreview = document.getElementById("lst-be-preview");
     const hrPreview = document.getElementById("lst-highrisk-preview");
+    const effectiveBalance = botAccountBalance > 0 ? botAccountBalance : detectedAccountBalance;
 
     if (entry > 0 && sl > 0 && entry !== sl) {
       const isLong = sl < entry;
+      const dist = Math.abs(entry - sl);
       badge.textContent = isLong ? "🟢 LONG" : "🔴 SHORT";
       badge.style.background = isLong ? "rgba(20,184,166,0.2)" : "rgba(244,63,94,0.2)";
       badge.style.color = isLong ? "#5eead4" : "#fda4af";
@@ -304,15 +340,18 @@
       bePreview.innerHTML = `Giá Chốt Hòa (BE): <b style="color:#fcd535;">${Number(bePrice.toPrecision(7))}</b> <span style="color:#64748b;">(Hủy TP khi chạm ${sl})</span>`;
 
       if (isHR) {
-        const notionalUsd = (detectedAccountBalance / 3.0) * 25.0;
+        const notionalUsd = (effectiveBalance / 3.0) * 25.0;
         const hrCoinVol = notionalUsd / entry;
         const hardSl = isLong ? entry * 0.96 : entry * 1.04;
         document.getElementById("lst-vol").value = Number(hrCoinVol.toPrecision(5));
-        hrPreview.innerHTML = `Vol: <b style="color:#c084fc;">$${notionalUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })}</b> (TK $${detectedAccountBalance.toLocaleString("en-US", { maximumFractionDigits: 0 })})<br/>🛑 SL Cứng 4%: <b style="color:#f43f5e;">${Number(hardSl.toPrecision(7))}</b>`;
+        hrPreview.innerHTML = `Vol: <b style="color:#c084fc;">$${notionalUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })}</b> (TK $${effectiveBalance.toLocaleString("en-US", { maximumFractionDigits: 0 })})<br/>🛑 SL Cứng 4%: <b style="color:#f43f5e;">${Number(hardSl.toPrecision(7))}</b>`;
+      } else if (botUseAccountBalance && botAccountBalance > 0 && dist > 0) {
+        const riskUsd = botAccountBalance * (riskPct / 100.0);
+        const calcVol = riskUsd / dist;
+        document.getElementById("lst-vol").value = Number(calcVol.toPrecision(4));
       }
 
       if (!autoSyncEnabled) {
-        const dist = Math.abs(entry - sl);
         const tp = isLong ? entry + dist * rr : entry - dist * rr;
         document.getElementById("lst-tp").value = Number(tp.toPrecision(7));
       }
@@ -324,7 +363,7 @@
     }
   }
 
-  ["lst-entry", "lst-sl", "lst-rr"].forEach((id) => {
+  ["lst-entry", "lst-sl", "lst-rr", "lst-risk-pct"].forEach((id) => {
     document.getElementById(id).addEventListener("input", () => {
       autoSyncEnabled = false;
       document.getElementById("lst-autosync").checked = false;
@@ -341,18 +380,21 @@
     const isHR = document.getElementById("lst-high-risk").checked;
 
     if (data && data.entry > 0 && data.sl > 0) {
-      if (data.risk_usd > 0 && data.risk_pct > 0) {
+      if (botAccountBalance <= 0 && data.risk_usd > 0 && data.risk_pct > 0) {
         detectedAccountBalance = data.risk_usd / (data.risk_pct / 100.0);
       }
       document.getElementById("lst-entry").value = data.entry;
       document.getElementById("lst-sl").value = data.sl;
       if (data.tp > 0) document.getElementById("lst-tp").value = data.tp;
-      if (!isHR && data.volume > 0) document.getElementById("lst-vol").value = data.volume;
+      if (!isHR && !(botUseAccountBalance && botAccountBalance > 0) && data.volume > 0) {
+        document.getElementById("lst-vol").value = data.volume;
+      }
       if (data.risk_pct > 0) document.getElementById("lst-risk-pct").value = data.risk_pct;
       if (data.rr > 0) document.getElementById("lst-rr").value = data.rr;
       updateSideBadge();
       if (showFeedback) {
-        statusEl.innerHTML = `<span style="color:#10b981;">✅ Đã đồng bộ: Entry ${data.entry} | SL ${data.sl} | TP ${data.tp}</span>`;
+        const balHint = botAccountBalance > 0 ? ` | Ví: $${botAccountBalance.toLocaleString("en-US", { maximumFractionDigits: 2 })}` : "";
+        statusEl.innerHTML = `<span style="color:#10b981;">✅ Đã đồng bộ: Entry ${data.entry} | SL ${data.sl}${balHint}</span>`;
       }
     } else if (showFeedback) {
       statusEl.innerHTML = `<span style="color:#f59e0b;">⚠️ Hãy bật hiển thị 'Values in status line' trên TradingView</span>`;
@@ -363,6 +405,9 @@
     if (!autoSyncEnabled) return;
     syncNow(false);
   }, 400);
+
+  syncBotHealth();
+  setInterval(syncBotHealth, 5000);
 
   function sendOrderToBot(orderType = "LIMIT") {
     if (autoSyncEnabled) syncNow(false);
@@ -397,15 +442,17 @@
       be_fee_pct: 0.04,
       high_risk_mode: highRiskMode,
       hard_sl_pct: 4.0,
-      account_balance: detectedAccountBalance,
       source: highRiskMode ? "TradingView (🔥 Mạo Hiểm)" : "TradingView (Alt+B)"
     };
+    if (botAccountBalance <= 0 && detectedAccountBalance > 0) {
+      payload.account_balance = detectedAccountBalance;
+    }
 
     if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
       chrome.runtime.sendMessage({ type: "PLACE_ORDER", botUrl: BOT_URL, payload }, (res) => {
         if (res && res.ok && res.data && res.data.trade) {
           const t = res.data.trade;
-          const extra = t.high_risk_mode ? ` | SL Cứng: ${t.hard_sl}` : ` | BE: ${t.be_price}`;
+          const extra = t.high_risk_mode ? ` | SL Cứng: ${t.hard_sl}` : ` | Vol: ${t.quantity} ($${t.notional_usd})`;
           statusEl.innerHTML = `<span style="color:#10b981;font-weight:700;">✅ Đã đặt ${t.side} @ ${t.entry}${extra}</span>`;
         } else {
           statusEl.innerHTML = `<span style="color:#f43f5e;">❌ ${res ? res.error : "Lỗi kết nối Bot"}</span>`;
@@ -421,7 +468,7 @@
           const d = await r.json();
           if (!r.ok) throw new Error(d.detail || "Lỗi đặt lệnh");
           const t = d.trade;
-          const extra = t.high_risk_mode ? ` | SL Cứng: ${t.hard_sl}` : ` | BE: ${t.be_price}`;
+          const extra = t.high_risk_mode ? ` | SL Cứng: ${t.hard_sl}` : ` | Vol: ${t.quantity} ($${t.notional_usd})`;
           statusEl.innerHTML = `<span style="color:#10b981;font-weight:700;">✅ Đã đặt ${t.side} @ ${t.entry}${extra}</span>`;
         })
         .catch((err) => {

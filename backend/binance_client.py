@@ -364,6 +364,68 @@ class BinanceFuturesClient:
             params["reduceOnly"] = "true"
         return await self._signed_request("POST", "/fapi/v1/order", params)
 
+    async def _place_conditional_order(
+        self,
+        symbol: str,
+        side: str,
+        position_side: str,
+        order_type: str,
+        quantity: float,
+        trigger_price: float,
+        price: Optional[float] = None,
+        reduce_only: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Đặt lệnh điều kiện (STOP_MARKET, TAKE_PROFIT_MARKET, STOP) trên Binance Futures.
+        Ưu tiên endpoint Algo Order mới (/fapi/v1/algoOrder - chuẩn Binance từ cuối 2025, tránh lỗi -4120),
+        tự động fallback về /fapi/v1/order nếu endpoint algo không khả dụng.
+        """
+        algo_params: Dict[str, Any] = {
+            "algoType": "CONDITIONAL",
+            "symbol": symbol,
+            "side": side,
+            "positionSide": position_side,
+            "type": order_type,
+            "quantity": quantity,
+            "triggerPrice": trigger_price,
+            "workingType": "MARK_PRICE",
+        }
+        if price is not None and price > 0:
+            algo_params["price"] = price
+            algo_params["timeInForce"] = "GTC"
+        if reduce_only:
+            algo_params["reduceOnly"] = "true"
+
+        try:
+            res = await self._signed_request("POST", "/fapi/v1/algoOrder", algo_params)
+            if isinstance(res, dict):
+                res.setdefault("orderId", res.get("algoId"))
+                res["is_algo"] = True
+            return res
+        except Exception as algo_err:
+            err_msg = str(algo_err)
+            # Chỉ fallback về /fapi/v1/order nếu endpoint /fapi/v1/algoOrder không tồn tại (404)
+            if "HTTP 404" in err_msg or "[-404]" in err_msg:
+                legacy_params: Dict[str, Any] = {
+                    "symbol": symbol,
+                    "side": side,
+                    "positionSide": position_side,
+                    "type": order_type,
+                    "quantity": quantity,
+                    "stopPrice": trigger_price,
+                    "workingType": "MARK_PRICE",
+                }
+                if price is not None and price > 0:
+                    legacy_params["price"] = price
+                    legacy_params["timeInForce"] = "GTC"
+                if reduce_only:
+                    legacy_params["reduceOnly"] = "true"
+                res = await self._signed_request("POST", "/fapi/v1/order", legacy_params)
+                if isinstance(res, dict):
+                    res["is_algo"] = False
+                return res
+            raise
+
     async def place_sl_tp_orders(
         self,
         symbol: str,
@@ -379,76 +441,75 @@ class BinanceFuturesClient:
         hedge = await self.is_hedge_mode()
         close_side = "SELL" if side.upper() == "LONG" else "BUY"
         pos_side = ("LONG" if side.upper() == "LONG" else "SHORT") if hedge else "BOTH"
+        reduce_only = not hedge
 
         results: Dict[str, Any] = {"sl_order": None, "tp_order": None, "hard_sl_order": None}
 
         if sl_price > 0:
-            if sl_mode.upper() == "STOP_LIMIT_BE" and be_price > 0:
-                # Đặt lệnh STOP-LIMIT trực tiếp trên Binance:
-                # Khi giá chạm stopPrice (SL), sàn tự kích hoạt lệnh LIMIT đóng tại be_price (Chốt Hòa)
-                sl_params: Dict[str, Any] = {
-                    "symbol": sym,
-                    "side": close_side,
-                    "positionSide": pos_side,
-                    "type": "STOP",
-                    "timeInForce": "GTC",
-                    "stopPrice": sl_price,
-                    "price": be_price,
-                    "quantity": quantity,
-                    "workingType": "MARK_PRICE",
-                }
-            else:
-                sl_params = {
-                    "symbol": sym,
-                    "side": close_side,
-                    "positionSide": pos_side,
-                    "type": "STOP_MARKET",
-                    "stopPrice": sl_price,
-                    "quantity": quantity,
-                    "workingType": "MARK_PRICE",
-                }
-            if not hedge:
-                sl_params["reduceOnly"] = "true"
             try:
-                results["sl_order"] = await self._signed_request("POST", "/fapi/v1/order", sl_params)
+                if sl_mode.upper() == "STOP_LIMIT_BE" and be_price > 0:
+                    # Đặt lệnh STOP-LIMIT trực tiếp trên Binance:
+                    # Khi giá chạm triggerPrice (SL), sàn tự kích hoạt lệnh LIMIT đóng tại be_price (Chốt Hòa)
+                    results["sl_order"] = await self._place_conditional_order(
+                        symbol=sym,
+                        side=close_side,
+                        position_side=pos_side,
+                        order_type="STOP",
+                        quantity=quantity,
+                        trigger_price=sl_price,
+                        price=be_price,
+                        reduce_only=reduce_only,
+                    )
+                else:
+                    results["sl_order"] = await self._place_conditional_order(
+                        symbol=sym,
+                        side=close_side,
+                        position_side=pos_side,
+                        order_type="STOP_MARKET",
+                        quantity=quantity,
+                        trigger_price=sl_price,
+                        reduce_only=reduce_only,
+                    )
             except Exception as e:
                 results["sl_error"] = str(e)
 
         if hard_sl_price > 0:
-            hard_params: Dict[str, Any] = {
-                "symbol": sym,
-                "side": close_side,
-                "positionSide": pos_side,
-                "type": "STOP_MARKET",
-                "stopPrice": hard_sl_price,
-                "quantity": quantity,
-                "workingType": "MARK_PRICE",
-            }
-            if not hedge:
-                hard_params["reduceOnly"] = "true"
             try:
-                results["hard_sl_order"] = await self._signed_request("POST", "/fapi/v1/order", hard_params)
+                results["hard_sl_order"] = await self._place_conditional_order(
+                    symbol=sym,
+                    side=close_side,
+                    position_side=pos_side,
+                    order_type="STOP_MARKET",
+                    quantity=quantity,
+                    trigger_price=hard_sl_price,
+                    reduce_only=reduce_only,
+                )
             except Exception as e:
                 results["hard_sl_error"] = str(e)
 
         if tp_price > 0:
-            tp_params: Dict[str, Any] = {
-                "symbol": sym,
-                "side": close_side,
-                "positionSide": pos_side,
-                "type": "TAKE_PROFIT_MARKET",
-                "stopPrice": tp_price,
-                "quantity": quantity,
-                "workingType": "MARK_PRICE",
-            }
-            if not hedge:
-                tp_params["reduceOnly"] = "true"
             try:
-                results["tp_order"] = await self._signed_request("POST", "/fapi/v1/order", tp_params)
+                results["tp_order"] = await self._place_conditional_order(
+                    symbol=sym,
+                    side=close_side,
+                    position_side=pos_side,
+                    order_type="TAKE_PROFIT_MARKET",
+                    quantity=quantity,
+                    trigger_price=tp_price,
+                    reduce_only=reduce_only,
+                )
             except Exception as e:
                 results["tp_error"] = str(e)
 
         return results
+
+    async def get_order(self, symbol: str, order_id: int) -> Dict[str, Any]:
+        sym = normalize_binance_symbol(symbol)
+        return await self._signed_request(
+            "GET",
+            "/fapi/v1/order",
+            {"symbol": sym, "orderId": order_id},
+        )
 
     async def cancel_order(self, symbol: str, order_id: int) -> Any:
         sym = normalize_binance_symbol(symbol)
@@ -457,6 +518,26 @@ class BinanceFuturesClient:
             "/fapi/v1/order",
             {"symbol": sym, "orderId": order_id},
         )
+
+    async def cancel_algo_order(self, symbol: str, algo_id: int) -> Any:
+        sym = normalize_binance_symbol(symbol)
+        return await self._signed_request(
+            "DELETE",
+            "/fapi/v1/algoOrder",
+            {"symbol": sym, "algoId": algo_id},
+        )
+
+    async def cancel_any_order(self, symbol: str, order_id: int, is_algo: bool = False) -> Any:
+        """Hủy lệnh thường hoặc lệnh Algo (SL/TP điều kiện), có fallback tự động nếu loại lệnh khác dự kiến."""
+        if is_algo:
+            try:
+                return await self.cancel_algo_order(symbol, order_id)
+            except Exception:
+                return await self.cancel_order(symbol, order_id)
+        try:
+            return await self.cancel_order(symbol, order_id)
+        except Exception:
+            return await self.cancel_algo_order(symbol, order_id)
 
     async def cancel_all_orders(self, symbol: str) -> Any:
         sym = normalize_binance_symbol(symbol)
@@ -471,4 +552,15 @@ class BinanceFuturesClient:
         if symbol:
             params["symbol"] = normalize_binance_symbol(symbol)
         return await self._signed_request("GET", "/fapi/v1/openOrders", params)
+
+    async def get_open_algo_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {}
+        if symbol:
+            params["symbol"] = normalize_binance_symbol(symbol)
+        res = await self._signed_request("GET", "/fapi/v1/openAlgoOrders", params)
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and isinstance(res.get("orders"), list):
+            return res["orders"]
+        return []
 
