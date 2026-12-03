@@ -51,8 +51,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Binance Futures Long/Short Tracker Bot v2.0.13",
-    version="2.0.13",
+    title="Binance Futures Long/Short Tracker Bot v2.0.14",
+    version="2.0.14",
     lifespan=lifespan,
 )
 
@@ -67,7 +67,7 @@ app.add_middleware(
 
 @app.middleware("http")
 async def add_private_network_access_headers(request: Request, call_next):
-    """Cho phép trang HTTPS TradingView gọi thẳng về http://localhost:8000 (Chrome PNA)."""
+    """Cho phép trang HTTPS TradingView gọi thẳng về http://localhost:8088 (Chrome PNA)."""
     if request.method == "OPTIONS":
         resp = JSONResponse(content={"ok": True})
         resp.headers["Access-Control-Allow-Origin"] = "*"
@@ -119,7 +119,7 @@ class ModifyTradeRequest(BaseModel):
 async def health_check():
     return {
         "status": "ok",
-        "version": "2.0.13",
+        "version": "2.0.14",
         "mode": engine.settings["trading_mode"],
         "account_balance": engine.account_cache.get("balance", 0.0),
         "use_account_balance_for_risk": bool(engine.settings.get("use_account_balance_for_risk", False)),
@@ -295,5 +295,5 @@ async def index():
     index_file = FRONTEND_DIR / "index.html"
     if index_file.exists():
         return HTMLResponse(index_file.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Binance Futures Long/Short Tracker Bot v2.0.3</h1>")
+    return HTMLResponse("<h1>Binance Futures Long/Short Tracker Bot v2.0.14</h1>")
 

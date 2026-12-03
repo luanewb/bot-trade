@@ -1,7 +1,7 @@
-// Background Service Worker (v2.0.13) - Cầu nối gửi lệnh từ TradingView sang Bot Localhost không lo chặn CORS/HTTPS
+// Background Service Worker (v2.0.14) - Cầu nối gửi lệnh từ TradingView sang Bot Localhost không lo chặn CORS/HTTPS
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "PLACE_ORDER") {
-    const botUrl = message.botUrl || "http://localhost:8000";
+    const botUrl = message.botUrl || "http://localhost:8088";
     fetch(`${botUrl}/api/orders/place`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -22,7 +22,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "CHECK_HEALTH") {
-    const botUrl = message.botUrl || "http://localhost:8000";
+    const botUrl = message.botUrl || "http://localhost:8088";
     fetch(`${botUrl}/api/health`)
       .then((res) => res.json())
       .then((data) => sendResponse({ ok: true, data }))
