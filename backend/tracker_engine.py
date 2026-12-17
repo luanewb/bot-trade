@@ -19,7 +19,7 @@ COUNTED_TRADE_STATUSES = ("ACTIVE", "HIT_TP", "HIT_SL", "HIT_HARD_SL", "HIT_BE",
 
 class TrackerEngine:
     """
-    Bộ máy quản lý lệnh chuẩn Long/Short Tracker v2.0.14 kết hợp chuẩn thao tác MT5
+    Bộ máy quản lý lệnh chuẩn Long/Short Tracker v2.0.15 kết hợp chuẩn thao tác MT5
     trên Binance Futures (hỗ trợ PAPER, TESTNET, MAINNET).
     """
 
@@ -66,10 +66,11 @@ class TrackerEngine:
         }
         self.event_logs: List[Dict[str, Any]] = []
         self._exchange_balance_synced: bool = False
+        self._missing_pos_ticks: Dict[str, int] = {}
         self._lock = asyncio.Lock()
         self._load_trades()
         self._load_daily_counts()
-        self._log("INFO", f"Khởi động Long/Short Tracker Bot v2.0.14 (Chế độ: {self.settings['trading_mode']})")
+        self._log("INFO", f"Khởi động Long/Short Tracker Bot v2.0.15 (Chế độ: {self.settings['trading_mode']})")
 
     def calc_be_price(self, symbol: str, side: str, entry_px: float, fee_pct: Optional[float] = None) -> float:
         """Tính mức giá Chốt Hòa (Breakeven) cộng phí 2 chiều (mặc định 0.04%)."""
@@ -663,9 +664,81 @@ class TrackerEngine:
             self._log("SUCCESS", f"Đã khớp lệnh Market ngay cho {trade['side']} {symbol} @ {mark_px}")
             return trade
 
+    async def _fetch_exchange_close_pnl(self, trade: Dict[str, Any], fallback_mark_px: float) -> tuple[float, float]:
+        """
+        Thử lấy Realized PnL thực tế từ lịch sử khớp lệnh Binance (/fapi/v1/userTrades)
+        khi vị thế đã được đóng trên sàn; nếu không lấy được thì fallback ước lượng theo mark_price.
+        """
+        symbol = trade["symbol"]
+        is_long = trade["side"] == "LONG"
+        r_dist = trade["risk_dist"] if trade.get("risk_dist", 0) > 0 else abs(trade["entry"] - trade["sl"])
+        if r_dist <= 0:
+            r_dist = 1.0
+        risk_usd = float(trade.get("risk_usd") or 0.0)
+        if risk_usd <= 0:
+            risk_usd = float(trade.get("initial_quantity") or trade.get("quantity") or 0.0) * r_dist
+
+        if self.settings["trading_mode"] in ("TESTNET", "MAINNET") and self.client.has_valid_credentials():
+            try:
+                now_ms = int(time.time() * 1000)
+                start_ts = int(trade.get("triggered_at") or trade.get("created_at") or 0)
+                # Binance /fapi/v1/userTrades chỉ hỗ trợ khoảng startTime trong vòng 7 ngày
+                query_start = start_ts if (start_ts > 0 and (now_ms - start_ts) < 6 * 86400 * 1000) else None
+                fills = await self.client.get_user_trades(symbol, start_time=query_start, limit=50)
+                close_order_side = "SELL" if is_long else "BUY"
+                matched_pnl = 0.0
+                matched_any = False
+                for f in fills:
+                    f_time = int(f.get("time") or 0)
+                    if start_ts > 0 and f_time < start_ts:
+                        continue
+                    if str(f.get("side", "")).upper() != close_order_side:
+                        continue
+                    rpnl = float(f.get("realizedPnl") or 0.0)
+                    if abs(rpnl) > 1e-12:
+                        matched_pnl += rpnl
+                        matched_any = True
+                if matched_any:
+                    closed_pnl = round(matched_pnl, 2)
+                    closed_r = round(closed_pnl / risk_usd, 2) if risk_usd > 0 else 0.0
+                    return closed_pnl, closed_r
+            except Exception:
+                pass
+
+        pnl_dist = (fallback_mark_px - trade["entry"]) if is_long else (trade["entry"] - fallback_mark_px)
+        closed_pnl = round(pnl_dist * trade["quantity"], 2)
+        closed_r = round(pnl_dist / r_dist, 2)
+        return closed_pnl, closed_r
+
+    async def _finalize_exchange_closed_trade(
+        self,
+        trade: Dict[str, Any],
+        mark_px: float,
+        reason: str = "EXCHANGE_MANUAL_CLOSE",
+        log_prefix: str = "🔄 Đồng bộ từ Binance",
+    ) -> None:
+        """Dọn lệnh SL/TP treo trên sàn và chuyển vị thế đã đóng tay trên Binance sang Lịch sử."""
+        await self._cleanup_exchange_orders(trade)
+        closed_pnl, closed_r = await self._fetch_exchange_close_pnl(trade, mark_px)
+        trade["realized_usd"] = round(trade.get("realized_usd", 0.0) + closed_pnl, 2)
+        trade["realized_r"] = closed_r
+        trade["floating_usd"] = 0.0
+        trade["floating_r"] = 0.0
+        trade["status"] = "MANUAL_CLOSE"
+        trade["closed_at"] = int(time.time() * 1000)
+        trade["close_reason"] = reason
+        self._missing_pos_ticks.pop(trade["id"], None)
+        self._record_daily_trade(trade)
+        self._log(
+            "WARN",
+            f"{log_prefix}: Vị thế {trade['side']} {trade['symbol']} ({trade['id']}) đã đóng trên sàn -> "
+            f"Đã dọn lệnh SL/TP & chuyển sang Lịch sử (PnL: ${trade['realized_usd']}, {trade['realized_r']}R)",
+        )
+
     async def close_active_position(self, trade_id: str, percent: float = 100.0) -> Dict[str, Any]:
         """
         Đóng vị thế đang ACTIVE (Đóng 100% hoặc Partial Close 25%, 50%, 75%) giống MT5.
+        Tự động phát hiện nếu vị thế đã được đóng tay trên Binance (tránh kẹt lỗi -2022).
         """
         async with self._lock:
             trade = self.trades.get(trade_id)
@@ -680,15 +753,63 @@ class TrackerEngine:
             pnl_dist = (mark_px - trade["entry"]) if is_long else (trade["entry"] - mark_px)
             r_dist = trade["risk_dist"] if trade["risk_dist"] > 0 else 1.0
 
-            if percent >= 99.9:
-                close_qty = trade["quantity"]
-                if self.settings["trading_mode"] in ("TESTNET", "MAINNET"):
-                    await self.client.place_market_order(
-                        symbol=symbol,
-                        side=trade["side"],
-                        quantity=close_qty,
-                        reduce_only=True,
+            is_live_mode = self.settings["trading_mode"] in ("TESTNET", "MAINNET")
+            exchange_qty: Optional[float] = None
+            if is_live_mode and self.client.has_valid_credentials():
+                try:
+                    pos_list = await self.client.get_position_risk(symbol)
+                    exchange_qty = self.client.extract_position_qty(pos_list, symbol, trade["side"])
+                except Exception:
+                    exchange_qty = None
+
+                # Nếu vị thế trên sàn đã về 0 (đã đóng tay trên Binance) -> Dọn lệnh treo & chuyển sang lịch sử luôn
+                if exchange_qty is not None and exchange_qty <= 1e-12:
+                    await self._finalize_exchange_closed_trade(
+                        trade,
+                        mark_px,
+                        reason="ALREADY_CLOSED_ON_EXCHANGE",
+                        log_prefix="🔄 Vị thế đã đóng trên sàn",
                     )
+                    self._save_trades()
+                    return trade
+
+            full_close = percent >= 99.9
+            if not full_close:
+                raw_close_qty = trade["quantity"] * (percent / 100.0)
+                close_qty = self.client.round_quantity(symbol, raw_close_qty)
+                if close_qty >= trade["quantity"] or (exchange_qty is not None and close_qty >= exchange_qty):
+                    full_close = True
+
+            if full_close:
+                close_qty = trade["quantity"]
+                if is_live_mode:
+                    order_qty = min(close_qty, exchange_qty) if (exchange_qty is not None and exchange_qty > 0) else close_qty
+                    try:
+                        await self.client.place_market_order(
+                            symbol=symbol,
+                            side=trade["side"],
+                            quantity=order_qty,
+                            reduce_only=True,
+                        )
+                    except Exception as e:
+                        err_str = str(e)
+                        if "-2022" in err_str or "ReduceOnly" in err_str:
+                            # Kiểm tra lại sàn phòng trường hợp vị thế vừa đóng xong
+                            try:
+                                pos_check = await self.client.get_position_risk(symbol)
+                                rem_qty = self.client.extract_position_qty(pos_check, symbol, trade["side"])
+                            except Exception:
+                                rem_qty = 0.0
+                            if rem_qty <= 1e-12:
+                                await self._finalize_exchange_closed_trade(
+                                    trade,
+                                    mark_px,
+                                    reason="ALREADY_CLOSED_ON_EXCHANGE",
+                                    log_prefix="🔄 Vị thế đã đóng trên sàn (-2022)",
+                                )
+                                self._save_trades()
+                                return trade
+                        raise
                     await self._cleanup_exchange_orders(trade)
 
                 closed_pnl = round(pnl_dist * close_qty, 2)
@@ -699,6 +820,7 @@ class TrackerEngine:
                 trade["status"] = "MANUAL_CLOSE"
                 trade["closed_at"] = int(time.time() * 1000)
                 trade["close_reason"] = "MANUAL_CLOSE"
+                self._missing_pos_ticks.pop(trade_id, None)
 
                 if self.settings["trading_mode"] == "PAPER":
                     self.settings["paper_balance"] = round(self.settings["paper_balance"] + closed_pnl, 2)
@@ -715,20 +837,39 @@ class TrackerEngine:
                 # Partial close (ví dụ 25%, 50%, 75%)
                 raw_close_qty = trade["quantity"] * (percent / 100.0)
                 close_qty = self.client.round_quantity(symbol, raw_close_qty)
-                if close_qty >= trade["quantity"]:
-                    close_qty = trade["quantity"]
+                if exchange_qty is not None and close_qty > exchange_qty:
+                    close_qty = exchange_qty
 
-                if self.settings["trading_mode"] in ("TESTNET", "MAINNET"):
-                    await self.client.place_market_order(
-                        symbol=symbol,
-                        side=trade["side"],
-                        quantity=close_qty,
-                        reduce_only=True,
-                    )
+                if is_live_mode:
+                    try:
+                        await self.client.place_market_order(
+                            symbol=symbol,
+                            side=trade["side"],
+                            quantity=close_qty,
+                            reduce_only=True,
+                        )
+                    except Exception as e:
+                        err_str = str(e)
+                        if "-2022" in err_str or "ReduceOnly" in err_str:
+                            try:
+                                pos_check = await self.client.get_position_risk(symbol)
+                                rem_qty = self.client.extract_position_qty(pos_check, symbol, trade["side"])
+                            except Exception:
+                                rem_qty = 0.0
+                            if rem_qty <= 1e-12:
+                                await self._finalize_exchange_closed_trade(
+                                    trade,
+                                    mark_px,
+                                    reason="ALREADY_CLOSED_ON_EXCHANGE",
+                                    log_prefix="🔄 Vị thế đã đóng trên sàn (-2022)",
+                                )
+                                self._save_trades()
+                                return trade
+                        raise
 
                 partial_pnl = round(pnl_dist * close_qty, 2)
                 trade["realized_usd"] = round(trade.get("realized_usd", 0.0) + partial_pnl, 2)
-                trade["quantity"] = self.client.round_quantity(symbol, trade["quantity"] - close_qty)
+                trade["quantity"] = self.client.round_quantity(symbol, max(0.0, trade["quantity"] - close_qty))
                 trade["risk_usd"] = round(trade["quantity"] * trade["risk_dist"], 2)
 
                 if self.settings["trading_mode"] == "PAPER":
@@ -743,6 +884,29 @@ class TrackerEngine:
                     f"Đã chốt {percent:.0f}% ({close_qty}) vị thế {trade['side']} {symbol} @ {mark_px} | Đã bỏ túi: ${partial_pnl}",
                 )
                 return trade
+
+    async def force_remove_active_position(self, trade_id: str) -> Dict[str, Any]:
+        """
+        Xóa cưỡng bức vị thế đang theo dõi khỏi bot (chỉ dọn lệnh SL/TP treo nếu có,
+        KHÔNG đặt lệnh Market đóng vị thế trên sàn). Dùng khi bị lệch trạng thái hoặc đổi API/mode.
+        """
+        async with self._lock:
+            trade = self.trades.get(trade_id)
+            if not trade:
+                raise ValueError(f"Không tìm thấy vị thế {trade_id}")
+            if self.settings["trading_mode"] in ("TESTNET", "MAINNET") and self.client.has_valid_credentials():
+                try:
+                    await self._cleanup_exchange_orders(trade)
+                except Exception:
+                    pass
+            removed = self.trades.pop(trade_id)
+            self._missing_pos_ticks.pop(trade_id, None)
+            self._save_trades()
+            self._log(
+                "WARN",
+                f"🗑️ Đã xóa cưỡng bức vị thế {removed['side']} {removed['symbol']} ({trade_id}) khỏi danh sách theo dõi của bot (không gửi lệnh đóng sàn).",
+            )
+            return removed
 
     async def move_to_breakeven(self, trade_id: str) -> Dict[str, Any]:
         """Dời Stop Loss về Hòa vốn (Entry + phí sàn) chỉ bằng 1 click."""
@@ -862,12 +1026,14 @@ class TrackerEngine:
 
     async def close_all_positions(self) -> int:
         active_ids = [tid for tid, t in self.trades.items() if t["status"] == "ACTIVE"]
+        closed_count = 0
         for tid in active_ids:
             try:
                 await self.close_active_position(tid, percent=100.0)
+                closed_count += 1
             except Exception as e:
                 self._log("ERROR", f"Lỗi đóng lệnh {tid}: {e}")
-        return len(active_ids)
+        return closed_count
 
     async def cancel_all_pending(self) -> int:
         waiting_ids = [tid for tid, t in self.trades.items() if t["status"] == "WAITING"]
@@ -905,9 +1071,11 @@ class TrackerEngine:
         if prices:
             self.live_prices.update(prices)
 
-        # Nếu đang ở TESTNET / MAINNET và có API Key -> Đồng bộ số dư & trạng thái lệnh từ sàn
+        # Nếu đang ở TESTNET / MAINNET và có API Key -> Đồng bộ số dư, vị thế & trạng thái lệnh từ sàn
         exchange_open_order_ids = set()
         open_orders_synced = False
+        exchange_positions: List[Dict[str, Any]] = []
+        positions_synced = False
         if self.settings["trading_mode"] in ("TESTNET", "MAINNET") and self.client.has_valid_credentials():
             try:
                 acct = await self.client.get_account_summary()
@@ -917,6 +1085,10 @@ class TrackerEngine:
                 self.account_cache["used_margin"] = round(acct["totalInitialMargin"], 2)
                 self.account_cache["free_margin"] = round(acct["availableBalance"], 2)
                 self._exchange_balance_synced = True
+                raw_positions = acct.get("positions")
+                if isinstance(raw_positions, list) and len(raw_positions) > 0:
+                    exchange_positions = raw_positions
+                    positions_synced = True
                 open_orders = await self.client.get_open_orders()
                 exchange_open_order_ids = {int(o["orderId"]) for o in open_orders if "orderId" in o}
                 open_orders_synced = True
@@ -1019,8 +1191,34 @@ class TrackerEngine:
                         if self.settings["trading_mode"] in ("TESTNET", "MAINNET"):
                             await self._attach_exchange_sl_tp(trade)
 
-                # 2. Trạng thái ACTIVE -> Tính Floating R, MFE, MAE & Kiểm tra HIT_TP / HIT_SL / STOP_LIMIT_BE
+                # 2. Trạng thái ACTIVE -> Đồng bộ vị thế thực tế từ Binance, tính Floating R/MFE/MAE & Kiểm tra HIT_TP / HIT_SL / STOP_LIMIT_BE
                 if status == "ACTIVE" and r_dist > 0:
+                    # Đồng bộ vị thế thực tế trên Binance: nếu vị thế đã đóng tay trên sàn -> tự động dọn lệnh & chuyển sang Lịch sử
+                    if (
+                        positions_synced
+                        and self.settings["trading_mode"] in ("TESTNET", "MAINNET")
+                        and trade.get("mode", self.settings["trading_mode"]) == self.settings["trading_mode"]
+                    ):
+                        ex_pos_qty = self.client.extract_position_qty(exchange_positions, sym, trade["side"])
+                        if ex_pos_qty > 1e-12:
+                            self._missing_pos_ticks.pop(tid, None)
+                        else:
+                            now_ms = int(time.time() * 1000)
+                            triggered_ts = int(trade.get("triggered_at") or trade.get("created_at") or 0)
+                            # Chờ tối thiểu 10 giây sau khi khớp và 3 chu kỳ liên tiếp để tránh lệch độ trễ API Binance
+                            if now_ms - triggered_ts >= 10_000:
+                                miss_cnt = self._missing_pos_ticks.get(tid, 0) + 1
+                                self._missing_pos_ticks[tid] = miss_cnt
+                                if miss_cnt >= 3:
+                                    await self._finalize_exchange_closed_trade(
+                                        trade,
+                                        mark_px,
+                                        reason="EXCHANGE_MANUAL_CLOSE",
+                                        log_prefix="🔄 Đồng bộ từ Binance",
+                                    )
+                                    changed = True
+                                    continue
+
                     pnl_dist = (mark_px - entry) if is_long else (entry - mark_px)
                     current_r = pnl_dist / r_dist
                     current_usd = pnl_dist * trade["quantity"]
@@ -1225,7 +1423,7 @@ class TrackerEngine:
         daily_limit = self.get_daily_trade_status()
 
         return {
-            "version": "2.0.14",
+            "version": "2.0.15",
             "mode": self.settings["trading_mode"],
             "account": self.account_cache,
             "positions": active_positions,

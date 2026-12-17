@@ -564,3 +564,59 @@ class BinanceFuturesClient:
             return res["orders"]
         return []
 
+    async def get_position_risk(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Lấy danh sách vị thế thực tế hiện có trên Binance Futures."""
+        params: Dict[str, Any] = {}
+        if symbol:
+            params["symbol"] = normalize_binance_symbol(symbol)
+        res = await self._signed_request("GET", "/fapi/v2/positionRisk", params)
+        return res if isinstance(res, list) else []
+
+    async def get_user_trades(
+        self,
+        symbol: str,
+        start_time: Optional[int] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Lấy lịch sử khớp lệnh tài khoản để đồng bộ Realized PnL khi vị thế được đóng tay trên sàn."""
+        params: Dict[str, Any] = {
+            "symbol": normalize_binance_symbol(symbol),
+            "limit": int(limit),
+        }
+        if start_time is not None and start_time > 0:
+            params["startTime"] = int(start_time)
+        res = await self._signed_request("GET", "/fapi/v1/userTrades", params)
+        return res if isinstance(res, list) else []
+
+    @staticmethod
+    def extract_position_qty(positions: List[Dict[str, Any]], symbol: str, side: str) -> float:
+        """
+        Trích xuất khối lượng vị thế đang mở thực tế trên Binance cho cặp tiền & chiều LONG/SHORT.
+        Hỗ trợ cả One-Way Mode (positionSide=BOTH) và Hedge Mode (positionSide=LONG/SHORT).
+        """
+        sym = normalize_binance_symbol(symbol)
+        side_u = side.upper()
+        total = 0.0
+        for p in positions:
+            if str(p.get("symbol", "")).upper() != sym:
+                continue
+            try:
+                amt = float(p.get("positionAmt") or 0.0)
+            except Exception:
+                continue
+            if abs(amt) <= 1e-12:
+                continue
+            pside = str(p.get("positionSide", "BOTH")).upper()
+            if side_u == "LONG":
+                if pside == "LONG":
+                    total += abs(amt)
+                elif pside == "BOTH" and amt > 0:
+                    total += amt
+            else:
+                if pside == "SHORT":
+                    total += abs(amt)
+                elif pside == "BOTH" and amt < 0:
+                    total += abs(amt)
+        return total
+
+

@@ -51,8 +51,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Binance Futures Long/Short Tracker Bot v2.0.14",
-    version="2.0.14",
+    title="Binance Futures Long/Short Tracker Bot v2.0.15",
+    version="2.0.15",
     lifespan=lifespan,
 )
 
@@ -119,7 +119,7 @@ class ModifyTradeRequest(BaseModel):
 async def health_check():
     return {
         "status": "ok",
-        "version": "2.0.14",
+        "version": "2.0.15",
         "mode": engine.settings["trading_mode"],
         "account_balance": engine.account_cache.get("balance", 0.0),
         "use_account_balance_for_risk": bool(engine.settings.get("use_account_balance_for_risk", False)),
@@ -174,6 +174,15 @@ async def trigger_market(trade_id: str):
 async def close_position(trade_id: str, req: ClosePositionRequest):
     try:
         trade = await engine.close_active_position(trade_id, percent=req.percent)
+        return {"ok": True, "trade": trade, "state": engine.get_dashboard_snapshot()}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/positions/{trade_id}")
+async def force_remove_position(trade_id: str):
+    try:
+        trade = await engine.force_remove_active_position(trade_id)
         return {"ok": True, "trade": trade, "state": engine.get_dashboard_snapshot()}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -295,5 +304,5 @@ async def index():
     index_file = FRONTEND_DIR / "index.html"
     if index_file.exists():
         return HTMLResponse(index_file.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Binance Futures Long/Short Tracker Bot v2.0.14</h1>")
+    return HTMLResponse("<h1>Binance Futures Long/Short Tracker Bot v2.0.15</h1>")
 
